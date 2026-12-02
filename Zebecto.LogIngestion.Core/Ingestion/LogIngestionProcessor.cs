@@ -52,6 +52,3 @@ public sealed partial class LogIngestionProcessor(
         Message = "Skipping invalid message at {Topic}[{Partition}]@{Offset}: {Reason}")]
     private partial void LogRejected(string topic, int partition, long offset, string reason);
 }
-
-/// <summary>Summary of a processed batch.</summary>
-public sealed record BatchResult(int Received, int Inserted, int Duplicates, int Rejected);

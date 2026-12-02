@@ -4,15 +4,6 @@ using Microsoft.Extensions.Options;
 
 namespace Zebecto.LogIngestion.Infrastructure.Kafka;
 
-/// <summary>Creates Kafka consumers. Exists so the consumer loop can be tested with a fake consumer.</summary>
-public interface IKafkaConsumerFactory
-{
-    /// <param name="onPartitionsRevoked">
-    /// Invoked (on the consuming thread) when partitions are revoked or lost during a rebalance.
-    /// </param>
-    IConsumer<Ignore, string> Create(Action<IReadOnlyCollection<TopicPartition>> onPartitionsRevoked);
-}
-
 internal sealed partial class KafkaConsumerFactory(
     IOptions<KafkaOptions> options,
     ILogger<KafkaConsumerFactory> logger) : IKafkaConsumerFactory
@@ -42,7 +33,7 @@ internal sealed partial class KafkaConsumerFactory(
 
         return new ConsumerBuilder<Ignore, string>(config)
             .SetValueDeserializer(Deserializers.Utf8)
-            .SetErrorHandler((_, error) => LogKafkaError(error.IsFatal, error.Code, error.Reason))
+            .SetErrorHandler((_, error) => LogKafkaError(error.IsFatal ? LogLevel.Critical : LogLevel.Warning, error.IsFatal, error.Code, error.Reason))
             .SetLogHandler((_, message) => LogKafkaClient(MapLevel(message.Level), message.Facility, message.Message))
             .SetPartitionsAssignedHandler((_, partitions) => LogAssigned(string.Join(", ", partitions)))
             .SetPartitionsRevokedHandler((_, offsets) =>
@@ -67,8 +58,9 @@ internal sealed partial class KafkaConsumerFactory(
         _ => LogLevel.Debug,
     };
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Kafka error (fatal: {IsFatal}) {Code}: {Reason}")]
-    private partial void LogKafkaError(bool isFatal, ErrorCode code, string reason);
+    // Most client errors are transient (broker restarts, network blips) and librdkafka recovers by itself.
+    [LoggerMessage(Message = "Kafka error (fatal: {IsFatal}) {Code}: {Reason}")]
+    private partial void LogKafkaError(LogLevel level, bool isFatal, ErrorCode code, string reason);
 
     [LoggerMessage(Message = "librdkafka [{Facility}] {Message}")]
     private partial void LogKafkaClient(LogLevel level, string facility, string message);

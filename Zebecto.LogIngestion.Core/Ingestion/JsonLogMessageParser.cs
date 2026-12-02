@@ -107,11 +107,4 @@ public sealed class JsonLogMessageParser(TimeProvider timeProvider) : ILogMessag
                 return false;
         }
     }
-
-    /// <summary>Wire format of a log message on the bus.</summary>
-    private sealed record LogMessageEnvelope(
-        string? EventType,
-        JsonElement Content,
-        DateTimeOffset? Timestamp,
-        JsonElement Metadata);
 }

@@ -1,12 +1,12 @@
-<Project Sdk="Microsoft.NET.Sdk.Worker">
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!--
+    Web SDK only for the health-check endpoints (Kestrel). The ingestion itself runs as hosted services.
+  -->
 
   <ItemGroup>
     <ProjectReference Include="..\Zebecto.LogIngestion.Core\Zebecto.LogIngestion.Core.csproj" />
     <ProjectReference Include="..\Zebecto.LogIngestion.Infrastructure\Zebecto.LogIngestion.Infrastructure.csproj" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.1" />
   </ItemGroup>
 
 </Project>

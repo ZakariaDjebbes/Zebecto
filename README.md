@@ -1,6 +1,6 @@
 # Zebecto — Log Ingestion Service
 
-A .NET 8 worker service that **pulls JSON log messages from Kafka and stores them in SQL Server**.
+A .NET 8 service that **pulls JSON log messages from Kafka and stores them in SQL Server**. It runs on a minimal ASP.NET Core host, which only serves health-check endpoints.
 
 ```
 Kafka topic(s) ──► KafkaIngestionService ──► LogIngestionProcessor ──► EfLogEventStore ──► SQL Server
@@ -44,7 +44,7 @@ Table `dbo.LogEvents`:
 | `IngestedAt` | `datetimeoffset` | |
 | `SourceTopic`, `SourcePartition`, `SourceOffset` | | **unique**: the idempotency key |
 
-The schema is managed by **EF Core migrations** (`src/Zebecto.LogIngestion.Infrastructure/Persistence/Migrations`).
+The schema is managed by **EF Core migrations** (`Zebecto.LogIngestion.Infrastructure/Persistence/Migrations`).
 
 ## Delivery guarantees and failure handling
 
@@ -56,22 +56,45 @@ The schema is managed by **EF Core migrations** (`src/Zebecto.LogIngestion.Infra
 - **Shutdown.** The buffered batch is flushed and committed, and the consumer leaves the group cleanly.
 - **Fatal Kafka error.** The host stops so the orchestrator (Docker, Kubernetes, a Windows service) restarts it.
 
+## Health checks
+
+| Endpoint | Purpose | Checks | Fails (503) when |
+|---|---|---|---|
+| `GET /health/live` | **Liveness**: restart the process if this fails | `consumer-liveness` | The consumer loop has stopped, or made no progress for `HealthChecks:LivenessTimeout` (5 min). |
+| `GET /health/ready` | **Readiness**: can it work right now? | `consumer`, `database` | The consumer isn't running yet or has stopped, or SQL Server is unreachable. |
+
+Responses are JSON with each check's status, description and data (last heartbeat, consecutive failures, last successful batch). **Degraded** (batch writes failing and being retried) returns 200.
+
+Liveness deliberately ignores SQL Server and Kafka. The service already waits and retries through their outages, and restarting it wouldn't help.
+
+The port is `8080` in the container (`ASPNETCORE_HTTP_PORTS`) and `http://localhost:5080` with `dotnet run`. Example Kubernetes probes:
+
+```yaml
+livenessProbe:  { httpGet: { path: /health/live,  port: 8080 }, periodSeconds: 15, timeoutSeconds: 5, failureThreshold: 3 }
+readinessProbe: { httpGet: { path: /health/ready, port: 8080 }, periodSeconds: 10, timeoutSeconds: 5 }
+startupProbe:   { httpGet: { path: /health/live,  port: 8080 }, periodSeconds: 5,  failureThreshold: 60 }
+```
+
+The endpoints are unauthenticated. Don't expose port 8080 publicly.
+
 **Scaling:** run more instances with the same `GroupId`. Kafka spreads partitions across them, so parallelism is capped by the topic's partition count.
 
 ## Project layout
 
+One file per type. Projects sit next to the solution file.
+
 ```
-src/
-  Zebecto.LogIngestion.Core/            Domain + business logic. No Kafka/EF dependencies.
-    Domain/LogEvent.cs                  The persisted entity.
-    Ingestion/JsonLogMessageParser.cs   JSON envelope → LogEvent (validation).
-    Ingestion/LogIngestionProcessor.cs  Parse a batch, skip invalid, store valid.
-    Ingestion/ILogEventStore.cs         Storage abstraction.
-  Zebecto.LogIngestion.Infrastructure/  Adapters.
-    Kafka/KafkaIngestionService.cs      The consume → batch → persist → commit loop (BackgroundService).
-    Kafka/KafkaConsumerFactory.cs       Confluent.Kafka consumer configuration.
-    Persistence/                        EF Core DbContext, mapping, store, migrations.
-  Zebecto.LogIngestion.Worker/          Host: Program.cs, appsettings, Dockerfile.
+Zebecto.sln
+Zebecto.LogIngestion.Core/            Domain + business logic. No Kafka, EF or ASP.NET dependencies.
+  Domain/                             LogEvent (persisted entity), SourcePosition.
+  Ingestion/                          JsonLogMessageParser (JSON → LogEvent + validation), LogIngestionProcessor,
+                                      ILogEventStore (storage abstraction), ParseResult, BatchResult, …
+Zebecto.LogIngestion.Infrastructure/  Adapters.
+  Kafka/                              KafkaIngestionService (consume → batch → persist → commit loop),
+                                      KafkaConsumerFactory, PendingBatch, options.
+  Persistence/                        EF Core DbContext, mapping, store, migrations, startup migrator.
+  Health/                             Liveness/readiness checks and the shared consumer health state.
+Zebecto.LogIngestion.Worker/          ASP.NET Core host: Program.cs, health endpoints, appsettings, Dockerfile.
 ```
 
 ## Running locally
@@ -82,7 +105,7 @@ src/
 docker compose up --build
 ```
 
-This starts Kafka (KRaft, single node), creates the `app-logs` topic with 3 partitions, starts SQL Server 2022 and the worker. The worker applies migrations at startup. Then send some test messages:
+This starts Kafka (KRaft, single node), creates the `app-logs` topic with 3 partitions, starts SQL Server 2022 and the worker. The worker applies migrations at startup and exposes its health endpoints on http://localhost:8080; the compose healthcheck calls `/health/live`. Then send some test messages:
 
 ```bash
 ./scripts/produce-sample-logs.sh
@@ -101,10 +124,10 @@ docker compose up -d kafka kafka-init sqlserver
 ```
 
 ```bash
-dotnet run --project src/Zebecto.LogIngestion.Worker
+dotnet run --project Zebecto.LogIngestion.Worker
 ```
 
-The `Development` environment (set by `launchSettings.json`) uses `appsettings.Development.json`, which points at `localhost` and applies migrations at startup.
+The `Development` environment (set by `launchSettings.json`) uses `appsettings.Development.json`, which points at `localhost` and applies migrations at startup. Health endpoints are on http://localhost:5080.
 
 ## Configuration
 
@@ -125,6 +148,7 @@ Settings come from `appsettings.json`, and can be overridden with environment va
 | `Database:ApplyMigrationsOnStartup` | `false` | Run EF migrations at startup. |
 | `Database:MaxRetryCount` | `5` | EF Core retries on transient SQL errors. |
 | `Database:CommandTimeoutSeconds` | `30` | SQL command timeout. |
+| `HealthChecks:LivenessTimeout` | `00:05:00` | Liveness fails after this long without consumer-loop progress (minimum 3 minutes). |
 
 Example for a secured cluster (Confluent Cloud style):
 
@@ -153,13 +177,13 @@ dotnet tool restore
 Add a migration after changing the model:
 
 ```bash
-dotnet ef migrations add <Name> -p src/Zebecto.LogIngestion.Infrastructure -o Persistence/Migrations
+dotnet ef migrations add <Name> -p Zebecto.LogIngestion.Infrastructure -o Persistence/Migrations
 ```
 
 Generate an idempotent SQL script, which is the recommended way to migrate production databases:
 
 ```bash
-dotnet ef migrations script --idempotent -p src/Zebecto.LogIngestion.Infrastructure -o migrations.sql
+dotnet ef migrations script --idempotent -p Zebecto.LogIngestion.Infrastructure -o migrations.sql
 ```
 
 `ApplyMigrationsOnStartup` is convenient for development and single-instance deployments. With several instances, run the script from your deployment pipeline instead.
@@ -167,6 +191,13 @@ dotnet ef migrations script --idempotent -p src/Zebecto.LogIngestion.Infrastruct
 ## Possible next steps
 
 - Dead-letter topic for invalid messages, instead of log-and-skip.
+- Isolate a batch that SQL Server rejects for a non-transient reason (see Known limitations).
 - Unit tests (parser, processor, batch tracker) and integration tests with Testcontainers.
-- Metrics (consumer lag, batch latency, rejected count) via OpenTelemetry, plus a health-check endpoint.
+- Metrics (consumer lag, batch latency, rejected count) and traces via OpenTelemetry.
 - Table partitioning or a retention job for `LogEvents` as it grows.
+
+## Known limitations
+
+- **A batch the database permanently rejects blocks ingestion.** Every batch-write failure is treated as retryable. The parser enforces every column constraint (lengths, required fields, metadata is a JSON object), so this shouldn't happen. If it does, the consumer retries that batch forever, and readiness reports `Degraded` with a growing failure count. A fix would split the failing batch to isolate the bad message, then dead-letter it.
+- **An invalid `timestamp` rejects the whole message**, instead of falling back to the broker timestamp.
+- **With `ApplyMigrationsOnStartup`, several instances starting at once** can race to migrate. Use the idempotent script for multi-instance deployments.

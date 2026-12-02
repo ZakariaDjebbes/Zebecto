@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Zebecto.LogIngestion.Core.Domain;
 using Zebecto.LogIngestion.Core.Ingestion;
+using Zebecto.LogIngestion.Infrastructure.Health;
 
 namespace Zebecto.LogIngestion.Infrastructure.Kafka;
 
@@ -23,15 +24,16 @@ namespace Zebecto.LogIngestion.Infrastructure.Kafka;
 internal sealed partial class KafkaIngestionService(
     IKafkaConsumerFactory consumerFactory,
     LogIngestionProcessor processor,
+    IngestionHealthState healthState,
     IOptions<KafkaOptions> kafkaOptions,
     IOptions<IngestionOptions> ingestionOptions,
     TimeProvider timeProvider,
     ILogger<KafkaIngestionService> logger) : BackgroundService
 {
+    private static readonly TimeSpan MaxPollTimeout = TimeSpan.FromMilliseconds(500);
+
     // Field required by the [LoggerMessage] source generator (it does not see primary-constructor parameters).
     private readonly ILogger _logger = logger;
-
-    private static readonly TimeSpan MaxPollTimeout = TimeSpan.FromMilliseconds(500);
 
     // Consume() is a blocking call, so the loop runs on a thread-pool thread instead of the host's startup path.
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
@@ -45,12 +47,14 @@ internal sealed partial class KafkaIngestionService(
         using var consumer = consumerFactory.Create(batch.RemovePartitions);
         consumer.Subscribe(kafkaOptions.Value.Topics);
         LogStarted(string.Join(", ", kafkaOptions.Value.Topics), kafkaOptions.Value.GroupId);
+        healthState.MarkRunning();
 
-        var consecutiveFailures = 0;
         try
         {
             while (!stoppingToken.IsCancellationRequested)
             {
+                healthState.Heartbeat();
+
                 var result = Consume(consumer, GetPollTimeout(batch, options));
                 if (result?.Message is not null)
                 {
@@ -63,14 +67,9 @@ internal sealed partial class KafkaIngestionService(
                     continue;
                 }
 
-                if (await TryFlushAsync(consumer, batch, stoppingToken).ConfigureAwait(false))
+                if (!await TryFlushAsync(consumer, batch, stoppingToken).ConfigureAwait(false))
                 {
-                    consecutiveFailures = 0;
-                }
-                else
-                {
-                    consecutiveFailures++;
-                    await DelayBeforeRetryAsync(consecutiveFailures, options, stoppingToken).ConfigureAwait(false);
+                    await DelayBeforeRetryAsync(healthState.ConsecutiveFailures, options, stoppingToken).ConfigureAwait(false);
                 }
             }
         }
@@ -80,6 +79,7 @@ internal sealed partial class KafkaIngestionService(
         }
         finally
         {
+            healthState.MarkStopped();
             await FlushOnShutdownAsync(consumer, batch, options.ShutdownFlushTimeout).ConfigureAwait(false);
             CloseConsumer(consumer);
         }
@@ -107,12 +107,14 @@ internal sealed partial class KafkaIngestionService(
             var result = await processor.ProcessAsync(batch.Messages, cancellationToken).ConfigureAwait(false);
             Commit(consumer, batch.GetCommitOffsets());
             LogBatchProcessed(result.Received, result.Inserted, result.Duplicates, result.Rejected);
+            healthState.RecordBatchSucceeded();
             batch.Clear();
             return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             LogBatchFailed(ex, batch.Count);
+            healthState.RecordBatchFailed();
             Rewind(consumer, batch.GetRewindOffsets());
             batch.Clear();
             return false;

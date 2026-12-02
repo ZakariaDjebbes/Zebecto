@@ -37,9 +37,3 @@ public sealed class LogEvent
     /// <summary>Offset of the event within its partition.</summary>
     public required long SourceOffset { get; init; }
 }
-
-/// <summary>
-/// Position of a message on the bus (topic / partition / offset). Used for idempotent writes:
-/// a redelivered message maps to the same position and is not stored twice.
-/// </summary>
-public sealed record SourcePosition(string Topic, int Partition, long Offset);
